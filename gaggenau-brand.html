@@ -715,40 +715,141 @@ footer{background:var(--ink);border-top:1px solid rgba(255,255,255,0.08);padding
 </footer>
 
 <script>
+(function () {
+  'use strict';
+  if (window.hpAttribution) return;
+  var KEYS = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content'];
+  var STORE = 'hp-attribution-v1', TTL = 30 * 60 * 1000;
+  function allowed(url) {
+    return url.protocol === 'https:' && (url.hostname === 'homeproject.online' ||
+      (url.hostname === 'e2-e5.github.io' && url.pathname.indexOf('/homeproject-external/') === 0));
+  }
+  function landing(value) {
+    try { var u = new URL(value); return allowed(u) ? u.href.slice(0, 2000) : ''; }
+    catch (_) { return ''; }
+  }
+  function read() {
+    try { var v = JSON.parse(sessionStorage.getItem(STORE));
+      return v && v.at && Date.now() - v.at < TTL && v.data && landing(v.data.landing_url) ? v.data : null;
+    } catch (_) { return null; }
+  }
+  var data = null, lastUrl = '';
+  function capture() {
+    if (location.href === lastUrl && data) return data;
+    lastUrl = location.href;
+    var u = new URL(location.href), tagged = KEYS.some(function (k) { return !!u.searchParams.get(k); });
+    if (tagged) {
+      data = { landing_url: landing(u.searchParams.get('hp_landing_url')) || location.href.slice(0, 2000) };
+      KEYS.forEach(function (k) { var value = u.searchParams.get(k); if (value) data[k] = value.slice(0, 200); });
+    } else data = read() || { landing_url: location.href.slice(0, 2000) };
+    try { sessionStorage.setItem(STORE, JSON.stringify({ at: Date.now(), data: data })); } catch (_) {}
+    return data;
+  }
+  function snapshot() {
+    // An untagged page must not keep an expired attribution alive indefinitely.
+    if (!KEYS.some(function (k) { return new URL(location.href).searchParams.get(k); }) && !read()) {
+      data = null; lastUrl = '';
+    }
+    var result = Object.assign({}, capture()); result.page_url = location.href.slice(0, 2000); return result;
+  }
+  function decorate(href) {
+    if (!href || href.charAt(0) === '#') return href;
+    try {
+      var u = new URL(href, location.href), a = snapshot();
+      if (!allowed(u) || u.pathname.indexOf('/api/') === 0 || u.pathname.indexOf('privacy-policy') !== -1 ||
+          !KEYS.some(function (k) { return a[k]; })) return href;
+      KEYS.forEach(function (k) { if (a[k]) u.searchParams.set(k, a[k]); else u.searchParams.delete(k); });
+      u.searchParams.set('hp_landing_url', a.landing_url);
+      return u.href;
+    } catch (_) { return href; }
+  }
+  function refreshLinks() {
+    document.querySelectorAll('a[href]').forEach(function (a) {
+      var value = decorate(a.getAttribute('href'));
+      if (value !== a.getAttribute('href')) a.setAttribute('href', value);
+    });
+  }
+  window.hpAttribution = { snapshot: snapshot, decorate: decorate, refreshLinks: refreshLinks };
+  capture(); refreshLinks();
+  var pending = false;
+  new MutationObserver(function () {
+    if (pending) return; pending = true;
+    queueMicrotask(function () { pending = false; refreshLinks(); });
+  }).observe(document.documentElement, { childList: true, subtree: true });
+  window.addEventListener('popstate', function () { capture(); refreshLinks(); });
+  document.addEventListener('pointerdown', refreshLinks, true);
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest && e.target.closest('a[href]');
+    if (!a) return;
+    var raw = a.getAttribute('href'), href = decorate(raw);
+    if (href !== raw) a.setAttribute('href', href);
+    // Next links use their original props; keep attribution on these routes too.
+    if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey &&
+        !e.defaultPrevented && !a.hasAttribute('download') && (!a.target || a.target === '_self') &&
+        raw.charAt(0) !== '#' && new URL(href, location.href).origin === location.origin &&
+        new URL(href, location.href).searchParams.has('hp_landing_url')) {
+      e.preventDefault(); e.stopPropagation(); location.assign(href);
+    }
+  }, true);
+})();
+
+
+async function saveLead(payload) {
+  const res = await fetch('https://80.91.86.53.nip.io/api/public/lead', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({...payload, message: [payload.message || '', '[ATTRIBUTION]', JSON.stringify(window.hpAttribution.snapshot())].join('\n')}),
+    signal: AbortSignal.timeout(30000)
+  });
+  if (!res.ok) return false;
+  const saved = await res.json();
+  return saved.ok === true && ((typeof saved.id === 'number' && saved.id > 0) ||
+    (typeof saved.id === 'string' && saved.id.trim().length > 0));
+}
+
 (function(m,e,t,r,i,k,a){m[i]=m[i]||function(){(m[i].a=m[i].a||[]).push(arguments)};
 m[i].l=1*new Date();
 k=e.createElement(t),a=e.getElementsByTagName(t)[0],k.async=1,k.src=r,a.parentNode.insertBefore(k,a)})
 (window,document,'script','https://mc.yandex.ru/metrika/tag.js','ym');
 ym(109998802,'init',{clickmap:true,trackLinks:true,accurateTrackBounce:true,webvisor:true});
 
-function submitForm(e) {
+let gaggenauSubmitting = false, gaggenauSaved = false;
+async function submitForm(e) {
   e.preventDefault();
+  if (gaggenauSubmitting || gaggenauSaved) return;
   const form = document.getElementById('gaggenau-form');
-  const success = document.getElementById('form-success');
-  const name = document.getElementById('f-name').value;
-  const phone = document.getElementById('f-phone').value;
-  const email = document.getElementById('f-email').value;
+  if (!form.reportValidity()) return;
+  const button = form.querySelector('button[type="submit"]');
+  const label = button.textContent;
+  gaggenauSubmitting = true; button.disabled = true;
+  button.textContent = 'Отправляем запрос...';
+  const name = document.getElementById('f-name').value.trim();
+  const phone = document.getElementById('f-phone').value.trim();
+  const email = document.getElementById('f-email').value.trim();
   const series = document.getElementById('f-series').value;
-  const comment = document.getElementById('f-comment').value;
-  const body = encodeURIComponent(
-    'Новый запрос с лендинга Gaggenau\n\n' +
-    'Имя: ' + name + '\n' +
-    'Телефон: ' + phone + '\n' +
-    'Email: ' + email + '\n' +
-    'Категория: ' + series + '\n' +
-    'Комментарий: ' + comment + '\n\n' +
-    '---\nОтправлено с: https://e2-e5.github.io/homeproject-external/gaggenau-brand.html'
-  );
-  const subject = encodeURIComponent('Запрос Gaggenau от ' + name + ' — ' + series);
-  window.location.href = 'mailto:info@homeproject.online?subject=' + subject + '&body=' + body;
-  try { ym(109998802,'reachGoal','gaggenau_lead'); } catch(err){}
-  form.style.display = 'none';
-  success.classList.add('show');
+  const comment = document.getElementById('f-comment').value.trim();
+  let saved = false;
+  try {
+    saved = await saveLead({name, phone, email,
+      message: '[GAGGENAU_REQUEST]\nКатегория: ' + series + '\nКомментарий: ' + comment,
+      consent: form.querySelector('[name="consent_pd"]').checked,
+      optin: form.querySelector('[name="consent_marketing"]').checked});
+  } catch (_) {}
+  gaggenauSubmitting = false;
+  if (saved) {
+    gaggenauSaved = true;
+    form.style.display = 'none';
+    document.getElementById('form-success').classList.add('show');
+    try { ym(109998802,'reachGoal','gaggenau_lead'); } catch (_) {}
+  } else {
+    button.disabled = false; button.textContent = label;
+    alert('Не удалось подтвердить отправку заявки. Попробуйте ещё раз или напишите в Telegram: @homeproject_ai_bot.');
+  }
 }
 
 document.querySelectorAll('a[href^="#"]').forEach(a => {
   a.addEventListener('click', function(e){
-    const target = document.querySelector(this.getAttribute('href'));
+    const href = this.getAttribute('href');
+    const target = href.length > 1 ? document.querySelector(href) : null;
     if(target){ e.preventDefault(); target.scrollIntoView({behavior:'smooth', block:'start'}); }
   });
 });
