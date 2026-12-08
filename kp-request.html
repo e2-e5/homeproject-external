@@ -370,6 +370,97 @@ footer a{color:var(--text-2)}
 </footer>
 
 <script>
+(function () {
+  'use strict';
+  if (window.hpAttribution) return;
+  var KEYS = ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content'];
+  var STORE = 'hp-attribution-v1', TTL = 30 * 60 * 1000;
+  function allowed(url) {
+    return url.protocol === 'https:' && (url.hostname === 'homeproject.online' ||
+      (url.hostname === 'e2-e5.github.io' && url.pathname.indexOf('/homeproject-external/') === 0));
+  }
+  function landing(value) {
+    try { var u = new URL(value); return allowed(u) ? u.href.slice(0, 2000) : ''; }
+    catch (_) { return ''; }
+  }
+  function read() {
+    try { var v = JSON.parse(sessionStorage.getItem(STORE));
+      return v && v.at && Date.now() - v.at < TTL && v.data && landing(v.data.landing_url) ? v.data : null;
+    } catch (_) { return null; }
+  }
+  var data = null, lastUrl = '';
+  function capture() {
+    if (location.href === lastUrl && data) return data;
+    lastUrl = location.href;
+    var u = new URL(location.href), tagged = KEYS.some(function (k) { return !!u.searchParams.get(k); });
+    if (tagged) {
+      data = { landing_url: landing(u.searchParams.get('hp_landing_url')) || location.href.slice(0, 2000) };
+      KEYS.forEach(function (k) { var value = u.searchParams.get(k); if (value) data[k] = value.slice(0, 200); });
+    } else data = read() || { landing_url: location.href.slice(0, 2000) };
+    try { sessionStorage.setItem(STORE, JSON.stringify({ at: Date.now(), data: data })); } catch (_) {}
+    return data;
+  }
+  function snapshot() {
+    // An untagged page must not keep an expired attribution alive indefinitely.
+    if (!KEYS.some(function (k) { return new URL(location.href).searchParams.get(k); }) && !read()) {
+      data = null; lastUrl = '';
+    }
+    var result = Object.assign({}, capture()); result.page_url = location.href.slice(0, 2000); return result;
+  }
+  function decorate(href) {
+    if (!href || href.charAt(0) === '#') return href;
+    try {
+      var u = new URL(href, location.href), a = snapshot();
+      if (!allowed(u) || u.pathname.indexOf('/api/') === 0 || u.pathname.indexOf('privacy-policy') !== -1 ||
+          !KEYS.some(function (k) { return a[k]; })) return href;
+      KEYS.forEach(function (k) { if (a[k]) u.searchParams.set(k, a[k]); else u.searchParams.delete(k); });
+      u.searchParams.set('hp_landing_url', a.landing_url);
+      return u.href;
+    } catch (_) { return href; }
+  }
+  function refreshLinks() {
+    document.querySelectorAll('a[href]').forEach(function (a) {
+      var value = decorate(a.getAttribute('href'));
+      if (value !== a.getAttribute('href')) a.setAttribute('href', value);
+    });
+  }
+  window.hpAttribution = { snapshot: snapshot, decorate: decorate, refreshLinks: refreshLinks };
+  capture(); refreshLinks();
+  var pending = false;
+  new MutationObserver(function () {
+    if (pending) return; pending = true;
+    queueMicrotask(function () { pending = false; refreshLinks(); });
+  }).observe(document.documentElement, { childList: true, subtree: true });
+  window.addEventListener('popstate', function () { capture(); refreshLinks(); });
+  document.addEventListener('pointerdown', refreshLinks, true);
+  document.addEventListener('click', function (e) {
+    var a = e.target.closest && e.target.closest('a[href]');
+    if (!a) return;
+    var raw = a.getAttribute('href'), href = decorate(raw);
+    if (href !== raw) a.setAttribute('href', href);
+    // Next links use their original props; keep attribution on these routes too.
+    if (e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey &&
+        !e.defaultPrevented && !a.hasAttribute('download') && (!a.target || a.target === '_self') &&
+        raw.charAt(0) !== '#' && new URL(href, location.href).origin === location.origin &&
+        new URL(href, location.href).searchParams.has('hp_landing_url')) {
+      e.preventDefault(); e.stopPropagation(); location.assign(href);
+    }
+  }, true);
+})();
+
+
+async function saveLead(payload) {
+  const res = await fetch('https://80.91.86.53.nip.io/api/public/lead', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({...payload, message: [payload.message || '', '[ATTRIBUTION]', JSON.stringify(window.hpAttribution.snapshot())].join('\n')}),
+    signal: AbortSignal.timeout(30000)
+  });
+  if (!res.ok) return false;
+  const saved = await res.json();
+  return saved.ok === true && ((typeof saved.id === 'number' && saved.id > 0) ||
+    (typeof saved.id === 'string' && saved.id.trim().length > 0));
+}
+
 document.getElementById('brandGrid').addEventListener('click',function(e){
   const b=e.target.closest('.tg'); if(b) b.classList.toggle('on');
 });
@@ -382,27 +473,11 @@ document.getElementById('budgetGrid').addEventListener('click',function(e){
   b.classList.add('on');
 });
 
-// Отправка с retry: 2 попытки, пауза 2 сек между ними
-async function submitKpRequest(payload){
-  const opts={method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)};
-  const url='https://80.91.86.53.nip.io/api/public/lead';
-  for(let attempt=0;attempt<2;attempt++){
-    try{
-      if(attempt>0){
-        await new Promise(r=>setTimeout(r,2000));
-      }
-      const res=await fetch(url,opts);
-      if(res.ok) return true;
-      if(res.status>=400&&res.status<500) return false;
-    }catch(e){
-      if(attempt===1) return false;
-    }
-  }
-  return false;
-}
+let kpSubmitting = false, kpSaved = false;
 
 document.getElementById('kpForm').addEventListener('submit',async function(e){
   e.preventDefault();
+  if (kpSubmitting || kpSaved) return;
   const name=document.getElementById('name').value.trim();
   const email=document.getElementById('email').value.trim();
   const phoneRaw=document.getElementById('phone').value.trim();
@@ -425,13 +500,17 @@ document.getElementById('kpForm').addEventListener('submit',async function(e){
 
   const btn=document.getElementById('submitBtn');
   const errDiv=document.getElementById('msgErr');
+  kpSubmitting=true;
   btn.disabled=true;
   errDiv.classList.remove('show');
   btn.innerHTML='<span style="color:#a5b4fc;font-size:16px">✦</span><span>Отправляем запрос...</span>';
 
-  const ok=await submitKpRequest({name,phone,email,message:parts.join('\n'),consent:true,optin:true});
+  let ok=false;
+  try { ok=await saveLead({name,phone,email,message:parts.join('\n'),consent:true,optin:true}); } catch (_) {}
+  kpSubmitting=false;
 
   if(ok){
+    kpSaved=true;
     const firstName=name.split(' ')[0];
     document.getElementById('successName').textContent=firstName;
     document.getElementById('successEmail').textContent=email;
